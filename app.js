@@ -610,7 +610,7 @@ async function analyzeWithDeepSeekBackend(model) {
   });
 
   const response = await fetch(INTERNAL_ANALYZE_ENDPOINT, { method: "POST", body: form });
-  const payload = await response.json();
+  const payload = await parseBackendResponse(response);
   state.backendVersion = payload.version || response.headers.get("X-LitSieve-Version") || "";
   if (!response.ok) throw new Error(payload.error || `后端返回 ${response.status}`);
   const results = Array.isArray(payload.results) ? payload.results : [];
@@ -621,6 +621,20 @@ async function analyzeWithDeepSeekBackend(model) {
     version: payload.version || state.backendVersion,
     results: results.map(normalizeProxyResult).sort((a, b) => b.score - a.score),
   };
+}
+
+async function parseBackendResponse(response) {
+  const raw = await response.text();
+  if (!raw.trim()) {
+    throw new Error(`后端返回空响应（HTTP ${response.status}）。请先打开 /healthz 检查服务是否成功启动。`);
+  }
+
+  try {
+    return JSON.parse(raw);
+  } catch (error) {
+    const preview = raw.replace(/\s+/g, " ").slice(0, 180);
+    throw new Error(`后端没有返回 JSON（HTTP ${response.status}）：${preview}`);
+  }
 }
 
 function normalizeProxyResult(result, index) {

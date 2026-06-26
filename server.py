@@ -546,27 +546,80 @@ def output_schema(material: dict[str, Any]) -> dict[str, Any]:
 
 
 def normalize_result(result: dict[str, Any], material: dict[str, Any]) -> dict[str, Any]:
-    status = result.get("status") if result.get("status") in {"keep", "maybe", "reject"} else "maybe"
+    status_raw = pick_value(result, "status", "verdict", "decision", "判断")
+    status = normalize_status(status_raw)
+    content_summary = pick_value(result, "contentSummary", "content_summary", "summary", "摘要", "内容概述")
+    usable_scope = pick_value(result, "usableScope", "usable_scope", "usableRange", "usable_range", "scope", "可用范围")
+    selection_reason = pick_value(result, "selectionReason", "selection_reason", "reason", "rationale", "选用原因", "选用或不选用原因")
+    limitations = pick_value(result, "limitations", "limits", "usageLimitations", "使用限制")
+    segments = pick_value(result, "segments", "evidence", "passages", "片段评分")
+
     normalized = {
         "id": result.get("id") or material["id"],
         "title": result.get("title") or material["title"],
         "status": status,
         "score": int(result.get("score") or 60),
         "tags": result.get("tags") or [],
-        "contentSummary": (result.get("contentSummary") or "").strip(),
-        "usableScope": (result.get("usableScope") or "").strip(),
-        "selectionReason": (result.get("selectionReason") or "").strip(),
-        "limitations": (result.get("limitations") or "").strip(),
-        "segments": result.get("segments") or [],
+        "contentSummary": normalize_text_field(content_summary),
+        "usableScope": normalize_text_field(usable_scope),
+        "selectionReason": normalize_text_field(selection_reason),
+        "limitations": normalize_text_field(limitations) or "使用前仍需核对原文页码、出版信息和引用格式。",
+        "segments": normalize_segments(segments),
     }
     validate_model_result(normalized)
     return normalized
 
 
+def pick_value(data: dict[str, Any], *keys: str) -> Any:
+    for key in keys:
+        if key in data and data[key] not in (None, ""):
+            return data[key]
+    return ""
+
+
+def normalize_text_field(value: Any) -> str:
+    if isinstance(value, str):
+        return value.strip()
+    if isinstance(value, list):
+        return "；".join(normalize_text_field(item) for item in value if normalize_text_field(item)).strip()
+    if isinstance(value, dict):
+        return "；".join(f"{key}：{normalize_text_field(item)}" for key, item in value.items() if normalize_text_field(item)).strip()
+    return str(value).strip() if value not in (None, "") else ""
+
+
+def normalize_status(value: Any) -> str:
+    text = normalize_text_field(value).lower()
+    if text in {"keep", "core", "use", "usable", "核心可用", "可用", "建议使用"}:
+        return "keep"
+    if text in {"reject", "exclude", "not_use", "not usable", "不建议使用", "剔除", "不可用"}:
+        return "reject"
+    return "maybe"
+
+
+def normalize_segments(value: Any) -> list[dict[str, Any]]:
+    if not isinstance(value, list):
+        return []
+    segments = []
+    for index, item in enumerate(value[:8], start=1):
+        if isinstance(item, dict):
+            segments.append(
+                {
+                    "label": normalize_text_field(pick_value(item, "label", "title", "page", "section", "位置")) or f"片段 {index}",
+                    "score": int(item.get("score") or item.get("评分") or 60),
+                    "text": normalize_text_field(pick_value(item, "text", "excerpt", "evidence", "内容")),
+                }
+            )
+        else:
+            segments.append({"label": f"片段 {index}", "score": 60, "text": normalize_text_field(item)})
+    return segments
+
+
 def validate_model_result(result: dict[str, Any]) -> None:
-    missing = [field for field in ("contentSummary", "usableScope", "selectionReason") if len(result[field]) < 12]
+    missing = [field for field in ("contentSummary", "selectionReason") if len(result[field]) < 12]
     if missing:
         raise APIError(502, f"DeepSeek 返回的分析不完整，缺少有效字段：{', '.join(missing)}。")
+    if len(result["usableScope"]) < 4:
+        result["usableScope"] = "未能定位到更具体的章节或页码范围，请结合原文复核。"
 
 
 def chunk_text(text: str, size: int) -> list[str]:

@@ -610,7 +610,7 @@ async function analyzeWithDeepSeekBackend(model) {
   });
 
   const response = await fetch(INTERNAL_ANALYZE_ENDPOINT, { method: "POST", body: form });
-  const payload = await response.json();
+  const payload = await parseBackendResponse(response);
   state.backendVersion = payload.version || response.headers.get("X-LitSieve-Version") || "";
   if (!response.ok) throw new Error(payload.error || `后端返回 ${response.status}`);
   const results = Array.isArray(payload.results) ? payload.results : [];
@@ -623,9 +623,23 @@ async function analyzeWithDeepSeekBackend(model) {
   };
 }
 
+async function parseBackendResponse(response) {
+  const raw = await response.text();
+  if (!raw.trim()) {
+    throw new Error(`后端返回空响应（HTTP ${response.status}）。请先打开 /healthz 检查服务是否成功启动。`);
+  }
+
+  try {
+    return JSON.parse(raw);
+  } catch (error) {
+    const preview = raw.replace(/\s+/g, " ").slice(0, 180);
+    throw new Error(`后端没有返回 JSON（HTTP ${response.status}）：${preview}`);
+  }
+}
+
 function normalizeProxyResult(result, index) {
   const sourcePaper = state.papers.find((paper) => paper.id === result.id) || state.papers[index] || {};
-  const status = ["keep", "maybe", "reject"].includes(result.status) ? result.status : "maybe";
+  const status = normalizeResultStatus(pickResultValue(result, "status", "verdict", "decision", "判断"));
   return {
     ...sourcePaper,
     id: result.id || sourcePaper.id || `model-${index}`,
@@ -633,14 +647,57 @@ function normalizeProxyResult(result, index) {
     score: Number(result.score) || 60,
     status,
     tags: Array.isArray(result.tags) && result.tags.length ? result.tags : [typeLabel(sourcePaper.type)],
-    segments: Array.isArray(result.segments) && result.segments.length ? result.segments : [{ label: "全文分析", score: Number(result.score) || 60, text: "" }],
+    segments: normalizeResultSegments(pickResultValue(result, "segments", "evidence", "passages", "片段评分"), Number(result.score) || 60),
     bestSegment: result.bestSegment || { label: "全文分析", score: Number(result.score) || 60 },
-    contentSummary: result.contentSummary || "后端未提供足够的内容概述。",
-    usableScope: result.usableScope || "后端未提供可用范围。",
-    selectionReason: result.selectionReason || "后端未提供选用依据。",
-    limitations: result.limitations || "后端未提供使用限制。",
-    reason: result.reason || result.selectionReason || "模型返回了筛选判断。",
+    contentSummary: normalizeResultText(pickResultValue(result, "contentSummary", "content_summary", "summary", "摘要", "内容概述")) || "后端未提供足够的内容概述。",
+    usableScope: normalizeResultText(pickResultValue(result, "usableScope", "usable_scope", "usableRange", "usable_range", "scope", "可用范围")) || "未能定位到更具体的章节或页码范围，请结合原文复核。",
+    selectionReason: normalizeResultText(pickResultValue(result, "selectionReason", "selection_reason", "reason", "rationale", "选用原因", "选用或不选用原因")) || "后端未提供选用依据。",
+    limitations: normalizeResultText(pickResultValue(result, "limitations", "limits", "usageLimitations", "使用限制")) || "使用前仍需核对原文页码、出版信息和引用格式。",
+    reason: normalizeResultText(pickResultValue(result, "reason", "selectionReason", "selection_reason", "选用原因")) || "模型返回了筛选判断。",
   };
+}
+
+function pickResultValue(result, ...keys) {
+  for (const key of keys) {
+    if (result && result[key] !== undefined && result[key] !== null && result[key] !== "") return result[key];
+  }
+  return "";
+}
+
+function normalizeResultText(value) {
+  if (typeof value === "string") return value.trim();
+  if (Array.isArray(value)) return value.map(normalizeResultText).filter(Boolean).join("；");
+  if (value && typeof value === "object") {
+    return Object.entries(value)
+      .map(([key, item]) => {
+        const text = normalizeResultText(item);
+        return text ? `${key}：${text}` : "";
+      })
+      .filter(Boolean)
+      .join("；");
+  }
+  return value === undefined || value === null ? "" : String(value).trim();
+}
+
+function normalizeResultStatus(value) {
+  const text = normalizeResultText(value).toLowerCase();
+  if (["keep", "core", "use", "usable", "核心可用", "可用", "建议使用"].includes(text)) return "keep";
+  if (["reject", "exclude", "not_use", "not usable", "不建议使用", "剔除", "不可用"].includes(text)) return "reject";
+  return "maybe";
+}
+
+function normalizeResultSegments(value, fallbackScore) {
+  if (!Array.isArray(value) || !value.length) return [{ label: "全文分析", score: fallbackScore, text: "" }];
+  return value.slice(0, 8).map((item, index) => {
+    if (item && typeof item === "object") {
+      return {
+        label: normalizeResultText(pickResultValue(item, "label", "title", "page", "section", "位置")) || `片段 ${index + 1}`,
+        score: Number(item.score || item["评分"] || fallbackScore),
+        text: normalizeResultText(pickResultValue(item, "text", "excerpt", "evidence", "内容")),
+      };
+    }
+    return { label: `片段 ${index + 1}`, score: fallbackScore, text: normalizeResultText(item) };
+  });
 }
 
 function renderFiles() {
